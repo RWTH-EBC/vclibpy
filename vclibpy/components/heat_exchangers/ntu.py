@@ -95,9 +95,13 @@ def calc_eps(R: float, NTU: float, flow_type: str) -> float:
     Returns:
         float: Effectiveness (eps) of the heat exchanger.
     """
-    if R in (0, 1):
-        return NTU / (NTU + 1)
+    if R == 0:
+        # One medium with infinite heat capacity rate (e.g. isothermal phase change):
+        # identical for all flow types
+        return 1 - np.exp(-NTU)
     if flow_type == "counter":
+        if R == 1:
+            return NTU / (NTU + 1)
         return (1 - np.exp(-NTU * (1 - R))) / (1 - R * np.exp(-NTU * (1 - R)))
     if flow_type == "cross":
         if NTU == 0:
