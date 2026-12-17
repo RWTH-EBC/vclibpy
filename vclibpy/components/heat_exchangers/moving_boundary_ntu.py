@@ -8,6 +8,33 @@ from vclibpy.components.heat_exchangers.utils import separate_phases, get_conden
 
 logger = logging.getLogger(__name__)
 
+# Below this temperature difference over the two-phase zone, it is treated as isothermal [K]
+MIN_GLIDE = 0.01
+
+
+def two_phase_cp(state_a, state_b, consider_glide: bool) -> float:
+    """
+    Effective specific heat capacity of the refrigerant in the two-phase zone between two states.
+
+    Without glide (pure fluids, azeotropes or consider_glide=False) the zone is isothermal and the
+    heat capacity infinite. With glide (zeotropic mixtures), a linear temperature profile over the
+    enthalpy is assumed: cp = dh / dT. The two-phase zone is then calculated like a single-phase
+    zone with finite heat capacity rate, so that the temperature difference to the secondary medium
+    follows the glide instead of using the dew (condenser) or inlet (evaporator) temperature only.
+
+    Args:
+        state_a (ThermodynamicState): One end of the two-phase zone
+        state_b (ThermodynamicState): Other end of the two-phase zone
+        consider_glide (bool): If False, always return infinity (isothermal, default behaviour)
+
+    Returns:
+        float: Effective specific heat capacity in J/(kg K)
+    """
+    dT = state_a.T - state_b.T
+    if not consider_glide or abs(dT) < MIN_GLIDE:
+        return np.inf
+    return (state_a.h - state_b.h) / dT
+
 
 class MovingBoundaryNTUCondenser(ExternalHeatExchanger):
     """
@@ -16,9 +43,12 @@ class MovingBoundaryNTUCondenser(ExternalHeatExchanger):
     Assumptions:
     - No phase changes in secondary medium
     - cp of secondary medium is constant over heat-exchanger
+    - Two-phase zone isothermal at the dew temperature, unless `consider_glide` is True
+      (then linear temperature profile from dew to bubble temperature, see `two_phase_cp`)
 
     See parent classes for arguments.
     """
+    consider_glide: bool = False
 
     def calc(self, inputs: Inputs, fs_state: FlowsheetState) -> (float, float):
         """
@@ -83,7 +113,7 @@ class MovingBoundaryNTUCondenser(ExternalHeatExchanger):
         # 2. Regime: Latent heat exchange
         Q_lat_ntu, A_lat = 0, 0
         if not np.isclose(Q_lat, 0):
-            primary_cp = np.inf
+            primary_cp = two_phase_cp(state_q1, state_q0, self.consider_glide)
             # Get transport properties:
             alpha_ref_wall = self.calc_alpha_two_phase(
                 state_q0=state_q0,
@@ -155,9 +185,12 @@ class MovingBoundaryNTUEvaporator(ExternalHeatExchanger):
     Assumptions:
     - No phase changes in secondary medium
     - cp of secondary medium is constant over heat-exchanger
+    - Two-phase zone isothermal at the inlet temperature, unless `consider_glide` is True
+      (then linear temperature profile from inlet to dew temperature, see `two_phase_cp`)
 
     See parent classes for arguments.
     """
+    consider_glide: bool = False
 
     def calc(self, inputs: Inputs, fs_state: FlowsheetState) -> (float, float):
         """
@@ -227,7 +260,11 @@ class MovingBoundaryNTUEvaporator(ExternalHeatExchanger):
         # 2. Regime: Latent heat exchange
         Q_lat_ntu, A_lat = 0, 0
         if not np.isclose(Q_lat, 0):
-            primary_cp = np.inf
+            # Refrigerant enters the two-phase zone at the inlet state (or at the bubble point,
+            # if the inlet is subcooled)
+            state_lat_in = state_q0 if Q_sc > 0 else self.state_inlet
+            primary_cp = two_phase_cp(state_q1, state_lat_in, self.consider_glide)
+            T_lat_in = state_lat_in.T if self.consider_glide else self.state_inlet.T
 
             alpha_ref_wall = self.calc_alpha_two_phase(
                 state_q0=state_q0,
@@ -245,7 +282,7 @@ class MovingBoundaryNTUEvaporator(ExternalHeatExchanger):
                     heat_exchanger=self,
                     m_flow_secondary_cp=self.m_flow_secondary_cp,
                     m_flow_primary_cp=self.m_flow * primary_cp,
-                    dT_max=(T_sh - self.state_inlet.T),
+                    dT_max=(T_sh - T_lat_in),
                     k=k_lat,
                     Q=Q_lat)
             else:
@@ -254,7 +291,7 @@ class MovingBoundaryNTUEvaporator(ExternalHeatExchanger):
             # Only use still available area:
             A_lat = min(self.A - A_sh, A_lat)
             Q_lat_ntu = ntu.calc_Q_ntu(
-                dT_max=(T_sh - self.state_inlet.T),
+                dT_max=(T_sh - T_lat_in),
                 k=k_lat,
                 m_flow_secondary_cp=self.m_flow_secondary_cp,
                 m_flow_primary_cp=self.m_flow * primary_cp,
