@@ -15,6 +15,7 @@ import os
 import warnings
 import shutil
 import atexit
+import itertools
 
 from ctREFPROP import ctREFPROP as _ctrp
 from ctREFPROP.ctREFPROP import REFPROPFunctionLibrary
@@ -31,6 +32,7 @@ logger = logging.getLogger(__name__)
 #   1. Environment variable RPLIBPATH (full path to the shared library)
 #   2. librefprop.<ext> or libREFPROP.<ext> in the RefProp folder (<ext> = so on Linux, dylib on macOS)
 IS_WINDOWS = os.name == "nt"
+_COPY_COUNTER = itertools.count()  # unique names of the library copies per process (Linux / macOS)
 
 if not IS_WINDOWS:
     # Shared libraries compiled with gfortran may return uninitialised bytes in string buffers (e.g. hUnits of
@@ -183,8 +185,9 @@ class RefProp(MedProp):
                 else:
                     # Unique name per instance: on Linux / macOS, a loaded library is not locked. Copying onto the
                     # library of another instance with the same fluid (e.g. a second flowsheet) would overwrite the
-                    # mapped file and crash the process.
-                    name = f"med_prop_{fluid_name}_{os.getpid()}_{id(self)}_REFPRP64{ext}"
+                    # mapped file and crash the process. A counter instead of id(self): ids can be reused, and the
+                    # dynamic loader returns an already loaded library for a known path (shared REFPROP state).
+                    name = f"med_prop_{fluid_name}_{os.getpid()}_{next(_COPY_COUNTER)}_REFPRP64{ext}"
                 self._delete_dll_path = os.path.join(copy_dll_directory, name)
                 shutil.copyfile(path_to_dll, self._delete_dll_path)
                 atexit.register(self.terminate)
@@ -202,6 +205,14 @@ class RefProp(MedProp):
         # Set path to RefProp package
         self._ref_prop_path = ref_prop_path
         self.rp = REFPROPFunctionLibrary(path_to_dll)
+        if not IS_WINDOWS and self._delete_dll_path is not None:
+            # On Linux / macOS the loaded library stays mapped after its file is removed. Removing the copy right away
+            # leaves no files behind, also if atexit does not run (multiprocessing workers, killed processes).
+            try:
+                os.remove(self._delete_dll_path)
+            except OSError as err:
+                logger.warning("Could not remove the copied RefProp library %s: %s", self._delete_dll_path, err)
+            self._delete_dll_path = None
         self.rp.SETPATHdll(ref_prop_path)
         self.molar_base_si = self.rp.GETENUMdll(0, "MOLAR BASE SI").iEnum
         # Set fluid name
