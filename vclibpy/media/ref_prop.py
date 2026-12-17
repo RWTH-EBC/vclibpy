@@ -15,13 +15,33 @@ import os
 import warnings
 import shutil
 import atexit
+import itertools
 
+from ctREFPROP import ctREFPROP as _ctrp
 from ctREFPROP.ctREFPROP import REFPROPFunctionLibrary
 
 from vclibpy.media import ThermodynamicState, TransportProperties, MedProp
 
 
 logger = logging.getLogger(__name__)
+
+# Platform handling (Linux / macOS)
+# On Windows nothing changes: REFPRP64.DLL in the RefProp folder is used as before.
+# On Linux / macOS the Windows dll cannot be loaded. There, a shared library compiled from the REFPROP sources is used
+# (e.g. with https://github.com/usnistgov/REFPROP-cmake). It is searched in the following order:
+#   1. Environment variable RPLIBPATH (full path to the shared library)
+#   2. librefprop.<ext> or libREFPROP.<ext> in the RefProp folder (<ext> = so on Linux, dylib on macOS)
+IS_WINDOWS = os.name == "nt"
+_COPY_COUNTER = itertools.count()  # unique names of the library copies per process (Linux / macOS)
+
+if not IS_WINDOWS:
+    # Shared libraries compiled with gfortran may return uninitialised bytes in string buffers (e.g. hUnits of
+    # ALLPROPSdll), which makes ctREFPROP fail on utf-8 decoding. Decode leniently instead - numeric outputs are
+    # unaffected.
+    def _trim_lenient(s):
+        return s.replace(b'\x00', b'').strip().decode('utf-8', errors='ignore')
+
+    _ctrp.trim = _trim_lenient
 
 
 class RefProp(MedProp):
@@ -158,10 +178,17 @@ class RefProp(MedProp):
             if copy_dll_directory is None:
                 copy_dll_directory = os.getcwd()
             try:
-                self._delete_dll_path = os.path.join(
-                    copy_dll_directory,
-                    f"med_prop_{fluid_name}_REFPRP64.dll"
-                )
+                # Keep the extension of the source library (.dll on Windows, .so / .dylib otherwise)
+                ext = os.path.splitext(path_to_dll)[1] or ".dll"
+                if IS_WINDOWS:
+                    name = f"med_prop_{fluid_name}_REFPRP64{ext}"
+                else:
+                    # Unique name per instance: on Linux / macOS, a loaded library is not locked. Copying onto the
+                    # library of another instance with the same fluid (e.g. a second flowsheet) would overwrite the
+                    # mapped file and crash the process. A counter instead of id(self): ids can be reused, and the
+                    # dynamic loader returns an already loaded library for a known path (shared REFPROP state).
+                    name = f"med_prop_{fluid_name}_{os.getpid()}_{next(_COPY_COUNTER)}_REFPRP64{ext}"
+                self._delete_dll_path = os.path.join(copy_dll_directory, name)
                 shutil.copyfile(path_to_dll, self._delete_dll_path)
                 atexit.register(self.terminate)
                 path_to_dll = self._delete_dll_path
@@ -178,6 +205,14 @@ class RefProp(MedProp):
         # Set path to RefProp package
         self._ref_prop_path = ref_prop_path
         self.rp = REFPROPFunctionLibrary(path_to_dll)
+        if not IS_WINDOWS and self._delete_dll_path is not None:
+            # On Linux / macOS the loaded library stays mapped after its file is removed. Removing the copy right away
+            # leaves no files behind, also if atexit does not run (multiprocessing workers, killed processes).
+            try:
+                os.remove(self._delete_dll_path)
+            except OSError as err:
+                logger.warning("Could not remove the copied RefProp library %s: %s", self._delete_dll_path, err)
+            self._delete_dll_path = None
         self.rp.SETPATHdll(ref_prop_path)
         self.molar_base_si = self.rp.GETENUMdll(0, "MOLAR BASE SI").iEnum
         # Set fluid name
@@ -1010,11 +1045,21 @@ class RefProp(MedProp):
         """
         Return the location of the dll
 
+        On Linux / macOS, the shared library compiled from the REFPROP sources is returned:
+        environment variable RPLIBPATH, else librefprop.<ext> or libREFPROP.<ext> in ref_prop_path.
+
         Return:
         :return: string path_to_dll:
             Path of a valid dll
         """
-        path_to_dll = os.path.join(ref_prop_path, r"REFPRP64.DLL")
+        if IS_WINDOWS:
+            path_to_dll = os.path.join(ref_prop_path, r"REFPRP64.DLL")
+        else:
+            path_to_dll = os.environ.get("RPLIBPATH")
+            if not path_to_dll:
+                ext = _ctrp.get_default_DLL_extension()
+                candidates = [os.path.join(ref_prop_path, name + "." + ext) for name in ("librefprop", "libREFPROP")]
+                path_to_dll = next((path for path in candidates if os.path.exists(path)), candidates[0])
 
         # Check if dll actually exists:
         if not os.path.exists(path_to_dll):
